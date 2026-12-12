@@ -18,7 +18,7 @@ from src.core.surf_transform import effective_surf_height
 from src.clients.buoy_client import BuoyClient, OAHU_BUOYS
 from src.clients.nws_client import NWSClient
 from src.clients.pacioos_client import PacIOOSClient
-from src.utils.timezones import dive_window_time, now_hst
+from src.utils.timezones import HST, dive_window_time, now_hst
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +87,7 @@ class BeachForecast:
     wind_direction: Optional[str] = None
     tide_phase: Optional[str] = None  # "rising", "falling", "high", "low"
     outlook: str = "Unknown"  # Grade A-F
-    score: float = 0
+    score: Optional[float] = None
     best_time: Optional[str] = None  # "5-9 AM", etc.
     why_recommended: Optional[str] = None  # Detailed explanation
     rain_chance: Optional[int] = None  # percentage 0-100
@@ -246,7 +246,7 @@ class DigestGenerator:
         Returns:
             DailyDigest with all condition information.
         """
-        digest = DailyDigest(generated_at=datetime.now())
+        digest = DailyDigest(generated_at=now_hst())
 
         try:
             # Get all ranked sites
@@ -260,7 +260,7 @@ class DigestGenerator:
             digest.total_sites = len(all_ranked)
             digest.diveable_sites = sum(1 for r in all_ranked if r.is_diveable)
             # Filter out Hanauma Bay from top sites (user never goes there)
-            filtered_sites = [r for r in all_ranked if "hanauma" not in r.site.name.lower()]
+            filtered_sites = [r for r in all_ranked if r.is_diveable and "hanauma" not in r.site.name.lower()]
             digest.top_sites = filtered_sites[:self.top_sites_count]
 
             # Calculate wave/wind ranges
@@ -519,6 +519,34 @@ class DigestGenerator:
 
         return window_rain_chance, window_rain_mm, pre_window_rain_mm
 
+    @staticmethod
+    def _wave_times_hst(df: pd.DataFrame) -> pd.DataFrame:
+        """Assign each PacIOOS sample to the correct Hawaii date and hour."""
+        local = pd.to_datetime(df["time"], utc=True).dt.tz_convert(HST)
+        return df.assign(date=local.dt.date, hour=local.dt.hour)
+
+    def _incomplete_beach(
+        self, ranked: RankedSite, height: Optional[float], period: Optional[float]
+    ) -> BeachForecast:
+        """Keep known hazards even when we cannot calculate wave power."""
+        inputs = build_scoring_input(
+            ranked.site, wave_height_ft=height, wave_period_s=period,
+            brown_water_advisory=ranked.conditions.brown_water_advisory,
+        )
+        passed, gates = self.ranker.scorer.check_safety_gates(inputs)
+        return BeachForecast(
+            name=ranked.site.name,
+            coast=self.COAST_DISPLAY_NAMES.get(ranked.site.coast, ranked.site.coast),
+            wave_height_ft=height,
+            wave_period_s=period,
+            outlook="Unrated" if passed else "F",
+            score=None if passed else 0,
+            why_recommended=(
+                "Wave height or period unavailable." if passed
+                else "Unsafe. " + " ".join(g.reason for g in gates)
+            ),
+        )
+
     def _find_best_time_window(
         self,
         pacioos: PacIOOSClient,
@@ -543,9 +571,7 @@ class DigestGenerator:
             if wave_df.empty:
                 return None
 
-            wave_df["time_parsed"] = pd.to_datetime(wave_df["time"])
-            wave_df["date"] = wave_df["time_parsed"].dt.date
-            wave_df["hour"] = wave_df["time_parsed"].dt.hour
+            wave_df = self._wave_times_hst(wave_df)
 
             # Filter to target date
             day_data = wave_df[wave_df["date"] == target_date].copy()
@@ -652,9 +678,7 @@ class DigestGenerator:
                 # PacIOOS SWAN model provides ~5 days of forecast
                 wave_df = pacioos.get_forecast(lat, lon, hours=min(days * 24, 120))
                 if not wave_df.empty and wave_df["wave_height_m"].notna().any():
-                    wave_df["time_parsed"] = pd.to_datetime(wave_df["time"])
-                    wave_df["date"] = wave_df["time_parsed"].dt.date
-                    buoy_forecasts[coast_name] = wave_df
+                    buoy_forecasts[coast_name] = self._wave_times_hst(wave_df)
                     logger.debug(f"Got wave forecast for {coast_name}: {len(wave_df)} records")
             except Exception as e:
                 logger.debug(f"No PacIOOS data for {coast_name}: {e}")
@@ -894,7 +918,7 @@ class DigestGenerator:
             recommended = []
 
             if i == 0 and ranked_sites:
-                # TODAY: Use actual ranked site data - show ALL diveable sites
+                # TODAY: Include tracked sites even in rough surf.
                 # Use OWM for per-site wind forecast (full day) instead of NWS snapshot
                 # which only shows the wind at report generation time (e.g. 5 AM calm).
                 # Reuse the ranker's OWM client so the per-site day-average wind is
@@ -911,13 +935,14 @@ class DigestGenerator:
                     if "hanauma" in site.site.name.lower():
                         continue
 
-                    # Only include diveable sites (wave height <= 6ft)
-                    wave_ht = site.conditions.wave_height_ft
-                    if wave_ht is None or wave_ht > 6:
-                        continue
-
                     cond = site.conditions
-                    score_result = site.score
+                    wave_ht = cond.wave_height_ft
+                    if site.score.wave_power_index is None and site.score.safety_gates_passed:
+                        if site.site.always_report:
+                            recommended.append(self._incomplete_beach(site, wave_ht, cond.wave_period_s))
+                        continue
+                    if (wave_ht is None or wave_ht > 6) and not site.site.always_report:
+                        continue
 
                     # Get per-site wind + rain forecast for the FULL day from OWM
                     site_wind = None
@@ -1135,8 +1160,8 @@ class DigestGenerator:
                         tide_phase=cond.tide_phase,
                         outlook=recalc_score.grade.value,
                         score=recalc_score.total_score,
-                        best_time=best_time or "morning",
-                        why_recommended=" + ".join(reasons) if reasons else None,
+                        best_time=best_time if recalc_score.diveable else None,
+                        why_recommended=" + ".join(reasons) if recalc_score.diveable else recalc_score.summary,
                         rain_chance=site_rain_chance,
                     )
                     recommended.append(beach)
@@ -1176,12 +1201,12 @@ class DigestGenerator:
                     wave_ht = None
                     wave_period = None
                     best_time_range = None
+                    morning_detail = None
+                    wave_window = None
                     try:
                         site_wave_df = pacioos.get_forecast(site_lat, site_lon, hours=min((i+1) * 24, 120))
                         if not site_wave_df.empty:
-                            site_wave_df["time_parsed"] = pd.to_datetime(site_wave_df["time"])
-                            site_wave_df["date"] = site_wave_df["time_parsed"].dt.date
-                            site_wave_df["hour"] = site_wave_df["time_parsed"].dt.hour
+                            site_wave_df = self._wave_times_hst(site_wave_df)
                             day_waves = site_wave_df[site_wave_df["date"] == forecast_date]
                             if not day_waves.empty:
                                 heights = day_waves["wave_height_m"].dropna() * 3.28084
@@ -1194,13 +1219,28 @@ class DigestGenerator:
                                 # Find best time window from hourly data
                                 day_waves = day_waves.copy()
                                 day_waves["wave_ft"] = day_waves["wave_height_m"] * 3.28084
+                                if site.site.always_report:
+                                    hour = dive_window_time(forecast_date).hour
+                                    sample = day_waves[day_waves["hour"] == hour].dropna(subset=["wave_ft", "period_s"])
+                                    if not sample.empty:
+                                        point = sample.iloc[0]
+                                        morning_detail = f"{hour:02d}:00 HST model {point.wave_ft:.1f} ft at {point.period_s:.1f} s"
                                 daylight = day_waves[(day_waves["hour"] >= 5) & (day_waves["hour"] <= 18)]
                                 if not daylight.empty:
                                     # Find best 4-hour window
                                     best_start = None
                                     best_avg = float("inf")
-                                    for start_hour in range(5, 16):
+                                    for start_hour in range(5, 15 if site.site.always_report else 16):
                                         window = daylight[(daylight["hour"] >= start_hour) & (daylight["hour"] < start_hour + 4)]
+                                        if site.site.always_report:
+                                            # A daily average can conceal rough hours. Require all
+                                            # four hourly samples before suggesting a time.
+                                            valid = window.dropna(subset=["wave_ft", "period_s"])
+                                            if valid["hour"].nunique() < 4:
+                                                continue
+                                            peak = build_scoring_input(site.site, wave_height_ft=valid["wave_ft"].max())
+                                            if not self.ranker.scorer.check_safety_gates(peak)[0]:
+                                                continue
                                         if len(window) >= 2:
                                             avg = window["wave_ft"].mean()
                                             if avg < best_avg:
@@ -1208,8 +1248,14 @@ class DigestGenerator:
                                                 best_start = start_hour
                                     if best_start is not None:
                                         best_time_range = f"{best_start:02d}:00-{min(best_start + 4, 18):02d}:00"
+                                        wave_window = best_time_range
                     except Exception as e:
                         logger.debug(f"PacIOOS query failed for {site.site.name}: {e}")
+
+                    # Tracked rows require site data for this date.
+                    if site.site.always_report and (wave_ht is None or wave_period is None):
+                        recommended.append(self._incomplete_beach(site, wave_ht, wave_period))
+                        continue
 
                     # Fall back to coast-level wave data if per-site data unavailable
                     if wave_ht is None:
@@ -1238,8 +1284,7 @@ class DigestGenerator:
                             )
                             wave_ht = effective
 
-                    # Skip if still no wave data or effective surf too high
-                    if wave_ht is None or wave_ht > 6:
+                    if wave_ht is None or (wave_ht > 6 and not site.site.always_report):
                         continue
 
                     # Get site-specific wind + rain forecast from OpenWeatherMap
@@ -1438,6 +1483,7 @@ class DigestGenerator:
                         wind_speed_mph=site_wind,
                         rainfall_48h_inches=None,
                         rain_chance_pct=rain_chance_pct,
+                        brown_water_advisory=site.conditions.brown_water_advisory,
                         coast_brown_water=site.conditions.coast_brown_water,
                         tide_phase=fc_tide_phase,
                         water_level_ft=fc_water_level,
@@ -1445,7 +1491,15 @@ class DigestGenerator:
                         evaluation_time=dive_window_time(forecast_date),
                     )
                     forecast_score = self.ranker.scorer.calculate_score(forecast_input)
+                    if not forecast_score.diveable:
+                        reasons = [forecast_score.summary]
+                    elif site.site.always_report and not wave_window:
+                        reasons.append("No complete four-hour window within the wave threshold.")
+                    if morning_detail:
+                        reasons.insert(0, morning_detail)
 
+                    # Wind-only and default windows do not establish wave conditions.
+                    display_time = wave_window if site.site.always_report else best_time_range
                     beach = BeachForecast(
                         name=site.site.name,
                         coast=self.COAST_DISPLAY_NAMES.get(site.site.coast, site.site.coast),
@@ -1457,14 +1511,17 @@ class DigestGenerator:
                         tide_phase=fc_tide_phase,
                         outlook=forecast_score.grade.value,
                         score=forecast_score.total_score,
-                        best_time=best_time_range,
+                        best_time=display_time if forecast_score.diveable else None,
                         why_recommended=" | ".join(reasons) if reasons else None,
                         rain_chance=site_rain_chance,
                     )
                     recommended.append(beach)
 
                 # Sort by wave height (lower is better for diving)
-                recommended.sort(key=lambda b: (b.wave_height_ft or 99, -b.score))
+                recommended.sort(key=lambda b: (
+                    b.wave_height_ft if b.wave_height_ft is not None else float("inf"),
+                    -(b.score or 0),
+                ))
 
             forecast.recommended_beaches = recommended
             forecasts.append(forecast)

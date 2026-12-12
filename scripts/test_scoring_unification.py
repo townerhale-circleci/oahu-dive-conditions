@@ -18,6 +18,7 @@ import sys
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -28,6 +29,7 @@ from src.core.scoring_input import build_scoring_input
 from src.core.site import DiveSite, SiteDatabase, get_site_database
 from src.core.ranker import SiteRanker, EnvironmentalConditions
 from src.digests.daily_digest import DigestGenerator
+from src.digests.formatter import format_email_html
 from src.utils.timezones import dive_window_time
 
 
@@ -270,6 +272,89 @@ def test_forecast_tide_score_not_uniform_100():
     return True
 
 
+def test_west_winter_report():
+    """Keep both entries visible through rough surf and gaps in point data."""
+    db = get_site_database()
+    sites = [db.get_site(key) for key in ("makua_beach", "yokohama_bay")]
+    for site in sites:
+        assert all(site.is_in_season(m) for m in range(1, 13)), site.name
+        assert site.max_safe_wave_height is None
+        scorer = DiveScorer()
+        inputs = build_scoring_input(site, wave_height_ft=3.5, wave_period_s=11)
+        assert scorer.check_safety_gates(inputs)[0], site.name
+        inputs.brown_water_advisory = True
+        assert not scorer.check_safety_gates(inputs)[0]
+        missing = build_scoring_input(site, wave_height_ft=None, wind_speed_mph=4,
+                                      tide_phase="high", evaluation_time=dive_window_time())
+        assert not scorer.calculate_score(missing).diveable
+    assert not db.get_site("makaha_beach").is_in_season(12)
+    assert db.get_site("makaha_beach").max_safe_wave_height == 4
+
+    ranker = _make_ranker()
+    ranker.buoy.get_current_conditions = lambda buoy_id: {
+        "wave_height_ft": 11, "swell_period_s": 14, "mean_direction_deg": 315,
+    }
+    # The last two samples belong to Dec 12 in Hawaii, despite the UTC date.
+    ranker.pacioos.get_forecast = lambda *args, **kwargs: pd.DataFrame({
+        "time": ["2026-12-12T06:00:00Z", "2026-12-12T17:00:00Z", "2026-12-13T01:00:00Z"],
+        "wave_height_m": [0.2, 2.0, 2.0], "period_s": [6, 11, 11],
+    })
+    with patch("src.digests.daily_digest.now_hst", return_value=dive_window_time(datetime(2026, 12, 11))):
+        digest = DigestGenerator(ranker=ranker).generate()
+    assert not digest.errors, digest.errors
+    html = format_email_html(digest)
+    assert "Diveable Sites (" not in html
+    for site in sites:
+        for day in digest.forecast_days:
+            rows = [row for row in day.recommended_beaches if row.name == site.name]
+            assert len(rows) == 1, (site.name, day.date)
+            row = rows[0]
+            if day.day_name in ("Today", "Tomorrow"):
+                assert row.outlook == "F" and not row.best_time, row
+                if day.day_name == "Tomorrow":
+                    assert abs(row.wave_height_ft - 6.56) < 0.01, row
+                    assert "07:00 HST model 6.6 ft at 11.0 s" in row.why_recommended, row
+            else:
+                assert row.wave_height_ft is None and row.score is None, row
+        assert html.count(site.name) >= len(digest.forecast_days)
+    print("  [OK] December west beaches stay visible with high surf or missing forecasts")
+    return True
+
+
+def test_west_forecast_hazards():
+    """Partial data and daily averages must not hide known hazards."""
+    ranker = _make_ranker()
+    makua, yokohama = [ranker.score_site(ranker.site_db.get_site(key))
+                       for key in ("makua_beach", "yokohama_bay")]
+    makua.conditions.brown_water_advisory = True
+
+    def waves(lat, lon, **kwargs):
+        if lat != yokohama.site.coordinates.lat:
+            return pd.DataFrame()
+        times = pd.date_range("2026-12-12", periods=48, freq="h", tz="Pacific/Honolulu")
+        # First day lacks periods. Second day averages 5.75 ft but reaches 7 ft all day.
+        feet = [8 if t.day == 12 else 7 if 5 <= t.hour <= 18 else 4 for t in times]
+        return pd.DataFrame({
+            "time": times.tz_convert("UTC"),
+            "wave_height_m": [ft / 3.28084 for ft in feet],
+            "period_s": [None if t.day == 12 else 10 for t in times],
+        })
+
+    ranker.pacioos.get_forecast = waves
+    gen = DigestGenerator(ranker=ranker)
+    with patch("src.digests.daily_digest.now_hst", return_value=dive_window_time(datetime(2026, 12, 11))):
+        days = gen._generate_forecast(days=3, ranked_sites=[makua, yokohama], alerts=[])
+    rows = {row.name: row for row in days[1].recommended_beaches}
+    assert rows[makua.site.name].outlook == "F"
+    assert "Brown Water" in rows[makua.site.name].why_recommended
+    assert rows[yokohama.site.name].outlook == "F"
+    assert rows[yokohama.site.name].wave_height_ft == 8
+    assert len(days[2].recommended_beaches) == 2
+    assert all(not row.best_time for day in days[1:] for row in day.recommended_beaches)
+    print("  [OK] Missing periods retain warnings and rough hours have no suggested time")
+    return True
+
+
 def run_all_tests():
     print("\n" + "#" * 60)
     print("# PLAN 5 SCORING-UNIFICATION TEST SUITE")
@@ -279,6 +364,8 @@ def run_all_tests():
         ("build_scoring_input path-independent", test_build_scoring_input_path_independent),
         ("Today grade == Top-Sites grade", test_today_grade_equals_top_sites_grade),
         ("Forecast tide score not uniform 100", test_forecast_tide_score_not_uniform_100),
+        ("West winter report", test_west_winter_report),
+        ("West hazards", test_west_forecast_hazards),
     ]
 
     passed = 0

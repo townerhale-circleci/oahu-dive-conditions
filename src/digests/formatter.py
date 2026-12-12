@@ -120,12 +120,17 @@ class DigestFormatter:
             "<body>",
             f'<div class="container">',
             f'<h1>Oahu Dive Conditions</h1>',
-            f'<p class="date">{date_str} at {time_str}</p>',
+            f'<p class="date">{date_str} at {time_str} HST</p>',
         ]
 
         # Alerts banner
         if d.alerts:
             html_parts.append(self._format_alerts_html(d.alerts))
+        html_parts.append(
+            '<p>Before entry, check the <a href="https://www.weather.gov/hfo/SRF">NWS surf forecast</a> '
+            'and <a href="https://eha-cloud.doh.hawaii.gov/cwb/#!/event/list">Hawaiʻi water advisories</a>. '
+            'Check the shorebreak, currents and exit at the beach.</p>'
+        )
 
         # Summary section
         html_parts.append('<div class="summary">')
@@ -528,16 +533,16 @@ class DigestFormatter:
             if day.best_coast:
                 html.append(f'<div class="forecast-detail"><strong>Best area:</strong> {day.best_coast}</div>')
 
-            # Recommended beaches - ALL diveable sites in table format (similar to Top Sites)
+            # Tracked sites stay visible even when unsafe or unrated.
             if day.recommended_beaches:
                 html.append('<div class="forecast-beaches">')
-                # Check if this is Today (has actual data) vs forecast days
-                is_today = (day.day_name == "Today")
-                if is_today:
-                    html.append(f'<strong>Diveable Sites ({len(day.recommended_beaches)}) - Live Data:</strong>')
-                else:
-                    html.append(f'<strong>Diveable Sites ({len(day.recommended_beaches)}) - Forecast:</strong>')
-                    html.append('<div style="font-size:0.8em; color:#666; margin:5px 0;">Note: Waves are coast-level forecast, wind is island-wide forecast</div>')
+                label = "Current conditions" if day.day_name == "Today" else "Site forecasts"
+                html.append(f'<strong>{label} ({len(day.recommended_beaches)})</strong>')
+                html.append('<div class="warning-note">Check local surf, currents and water quality before entry. '
+                            'F means unsafe. Unrated means data is missing.</div>')
+                if day.day_name != "Today":
+                    html.append('<div>Waves show daily estimates. The 07:00 HST values use the local wave model. '
+                                'Shorebreak can be higher.</div>')
                 html.append('<table style="font-size: 0.85em; margin-top: 8px;">')
                 html.append('<tr><th>#</th><th>Site</th><th>Grade</th><th>Score</th><th>Waves</th><th>WPI</th><th>Wind</th><th>Rain</th><th>Best Time</th><th>Why</th></tr>')
                 for i, beach in enumerate(day.recommended_beaches, 1):
@@ -561,7 +566,7 @@ class DigestFormatter:
                         wind_str = "-"
 
                     # Best time column
-                    time_str = beach.best_time or "05:00-09:00"
+                    time_str = beach.best_time or "—"
 
                     # Why column - show ranking reason
                     why_str = beach.why_recommended or "-"

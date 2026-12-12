@@ -98,7 +98,7 @@ class ScoringInput:
     high_surf_advisory: bool = False
 
     # Site context
-    site_max_safe_height_ft: float = 6.0
+    site_max_safe_height_ft: Optional[float] = None
     site_optimal_tide: str = "any"
     site_swell_exposure_primary: Optional[str] = None  # "N", "NW", "S", etc.
 
@@ -727,6 +727,10 @@ class DiveScorer:
 
         data_completeness = factors_present / 5.0
 
+        if wpi is None:
+            warnings.append("Wave height or period unavailable. Cannot assess dive conditions.")
+            grade = self._cap_grade_at_c(grade)
+
         # Cap the grade (but not the numeric score) when data is too sparse to
         # trust, and surface why.
         if data_completeness < 0.6:
@@ -751,11 +755,13 @@ class DiveScorer:
 
         # Generate summary
         summary = self._generate_summary(total_score, grade, wpi, inputs, wind_type)
+        if wpi is None:
+            summary = "Wave height or period unavailable. Cannot assess dive conditions."
 
         return ScoringResult(
             total_score=round(total_score, 1),
             grade=grade,
-            diveable=total_score >= 40,  # Threshold for "diveable"
+            diveable=wpi is not None and total_score >= 40,
             wave_power_score=round(wave_power_score, 1),
             wind_score=round(wind_score, 1),
             visibility_score=round(visibility_score, 1),

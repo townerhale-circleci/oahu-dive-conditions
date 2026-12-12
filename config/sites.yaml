@@ -321,6 +321,7 @@ west_side:
 
     - name: "Yokohama Bay (Keawaula)"
       id: yokohama_bay
+      always_report: true
       coordinates:
         lat: 21.5531
         lon: -158.2536
@@ -328,8 +329,8 @@ west_side:
         min_ft: 15
         max_ft: 40
       seasonal_window:
-        start_month: 4
-        end_month: 10
+        start_month: 1
+        end_month: 12
       skill_level: intermediate
       regulations:
         mlcd: false
@@ -339,7 +340,6 @@ west_side:
       swell_exposure:
         primary: NW
         secondary: W
-        max_safe_height_ft: 3
       optimal_tide: high
       optimal_time: morning
       nearest_buoy: "51212"
@@ -348,6 +348,7 @@ west_side:
 
     - name: "Makua Beach"
       id: makua_beach
+      always_report: true
       coordinates:
         lat: 21.5267
         lon: -158.2356
@@ -355,8 +356,8 @@ west_side:
         min_ft: 35
         max_ft: 60
       seasonal_window:
-        start_month: 4
-        end_month: 10
+        start_month: 1
+        end_month: 12
       skill_level: advanced
       regulations:
         mlcd: false
@@ -366,7 +367,6 @@ west_side:
       swell_exposure:
         primary: NW
         secondary: W
-        max_safe_height_ft: 3
       optimal_tide: high
       optimal_time: morning
       nearest_buoy: "51212"

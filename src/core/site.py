@@ -66,7 +66,7 @@ class SwellExposure:
     """Site's swell exposure characteristics."""
     primary: str  # Primary swell direction (N, NW, S, etc.)
     secondary: Optional[str] = None
-    max_safe_height_ft: float = 6.0
+    max_safe_height_ft: Optional[float] = None  # The scorer supplies the shared default.
 
 
 @dataclass
@@ -87,6 +87,7 @@ class DiveSite:
     fallback_buoy: Optional[str] = None  # tried if nearest_buoy errors (e.g. offline 51207)
     nearest_streamgage: Optional[str] = None
     notes: str = ""
+    always_report: bool = False  # Show rough or unknown conditions in the daily tables.
 
     def is_in_season(self, month: Optional[int] = None) -> bool:
         """Check if site is currently in season."""
@@ -105,8 +106,8 @@ class DiveSite:
         return self.regulations.mlcd
 
     @property
-    def max_safe_wave_height(self) -> float:
-        """Get maximum safe wave height for this site."""
+    def max_safe_wave_height(self) -> Optional[float]:
+        """Return the site's wave threshold override, if present."""
         return self.swell_exposure.max_safe_height_ft
 
 
@@ -196,7 +197,7 @@ class SiteDatabase:
             swell_exposure=SwellExposure(
                 primary=swell.get("primary", "N"),
                 secondary=swell.get("secondary"),
-                max_safe_height_ft=swell.get("max_safe_height_ft", 6.0),
+                max_safe_height_ft=swell.get("max_safe_height_ft"),
             ),
             optimal_tide=data.get("optimal_tide", "any"),
             optimal_time=data.get("optimal_time", "morning"),
@@ -204,6 +205,7 @@ class SiteDatabase:
             fallback_buoy=data.get("fallback_buoy"),
             nearest_streamgage=data.get("nearest_streamgage"),
             notes=data.get("notes", ""),
+            always_report=data.get("always_report", False),
         )
 
     def get_site(self, site_id: str) -> Optional[DiveSite]:
